@@ -7,11 +7,11 @@ from functools import wraps
 
 from flask import (
     Flask, request, redirect, url_for, session,
-    render_template_string, send_from_directory, abort, flash
+    render_template_string, send_from_directory, abort
 )
 from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.utils import secure_filename
 from authlib.integrations.flask_client import OAuth
+
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "5TVE-change-this-secret")
@@ -33,6 +33,7 @@ CATEGORIES = [
     "Spor", "Teknoloji", "Eğitim"
 ]
 
+
 # GOOGLE OAUTH
 oauth = OAuth(app)
 google = oauth.register(
@@ -44,6 +45,7 @@ google = oauth.register(
 )
 
 
+# DATABASE
 def db():
     con = sqlite3.connect(DATABASE)
     con.row_factory = sqlite3.Row
@@ -82,23 +84,47 @@ def init_db():
         content TEXT NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS subscriptions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subscriber_id INTEGER NOT NULL,
+        channel_id INTEGER NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(subscriber_id, channel_id),
+        CHECK(subscriber_id != channel_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        is_read INTEGER DEFAULT 0
+    );
     """)
 
     user_columns = {
         row["name"] for row in con.execute("PRAGMA table_info(users)")
     }
+
     video_columns = {
         row["name"] for row in con.execute("PRAGMA table_info(videos)")
     }
 
     if "display_name" not in user_columns:
         con.execute("ALTER TABLE users ADD COLUMN display_name TEXT")
+
     if "email" not in user_columns:
         con.execute("ALTER TABLE users ADD COLUMN email TEXT")
+
     if "profile_image" not in user_columns:
         con.execute("ALTER TABLE users ADD COLUMN profile_image TEXT")
+
     if "category" not in video_columns:
-        con.execute("ALTER TABLE videos ADD COLUMN category TEXT DEFAULT 'Genel'")
+        con.execute(
+            "ALTER TABLE videos ADD COLUMN category TEXT DEFAULT 'Genel'"
+        )
 
     con.commit()
     con.close()
@@ -107,6 +133,7 @@ def init_db():
 init_db()
 
 
+# GENERAL FUNCTIONS
 def login_required(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -117,7 +144,10 @@ def login_required(func):
 
 
 def allowed_file(filename, extensions):
-    return "." in filename and filename.rsplit(".", 1)[1].lower() in extensions
+    return (
+        "." in filename
+        and filename.rsplit(".", 1)[1].lower() in extensions
+    )
 
 
 def current_user():
@@ -127,7 +157,8 @@ def current_user():
 
     con = db()
     user = con.execute(
-        "SELECT * FROM users WHERE username=?", (username,)
+        "SELECT * FROM users WHERE username=?",
+        (username,)
     ).fetchone()
     con.close()
     return user
@@ -136,7 +167,8 @@ def current_user():
 def user_info(username):
     con = db()
     user = con.execute(
-        "SELECT * FROM users WHERE username=?", (username,)
+        "SELECT * FROM users WHERE username=?",
+        (username,)
     ).fetchone()
     con.close()
     return user
@@ -149,7 +181,8 @@ def unique_username(base):
     number = 1
 
     while con.execute(
-        "SELECT id FROM users WHERE username=?", (username,)
+        "SELECT id FROM users WHERE username=?",
+        (username,)
     ).fetchone():
         username = f"{base}{number}"
         number += 1
@@ -158,6 +191,85 @@ def unique_username(base):
     return username
 
 
+def get_videos(user=None, category=None, search=None, owners=None):
+    con = db()
+
+    sql = "SELECT * FROM videos WHERE 1=1"
+    args = []
+
+    if category:
+        sql += " AND category=?"
+        args.append(category)
+
+    if search:
+        sql += " AND title LIKE ?"
+        args.append("%" + search + "%")
+
+    if owners is not None:
+        if not owners:
+            con.close()
+            return []
+
+        placeholders = ",".join("?" for _ in owners)
+        sql += f" AND owner IN ({placeholders})"
+        args.extend(owners)
+
+    sql += " ORDER BY id DESC"
+    rows = con.execute(sql, args).fetchall()
+
+    result = []
+
+    for row in rows:
+        item = dict(row)
+
+        item["like_count"] = con.execute(
+            "SELECT COUNT(*) FROM likes WHERE video_id=?",
+            (row["id"],)
+        ).fetchone()[0]
+
+        item["liked"] = False
+
+        if user:
+            item["liked"] = con.execute(
+                "SELECT 1 FROM likes WHERE video_id=? AND username=?",
+                (row["id"], user)
+            ).fetchone() is not None
+
+        item["comments"] = con.execute(
+            """SELECT username,content FROM comments
+               WHERE video_id=? ORDER BY id DESC""",
+            (row["id"],)
+        ).fetchall()
+
+        result.append(item)
+
+    con.close()
+    return result
+
+
+def subscriber_count(username):
+    con = db()
+    count = con.execute("""
+        SELECT COUNT(*)
+        FROM subscriptions s
+        JOIN users u ON u.id=s.channel_id
+        WHERE u.username=?
+    """, (username,)).fetchone()[0]
+    con.close()
+    return count
+
+
+def notification_count(username):
+    con = db()
+    count = con.execute(
+        "SELECT COUNT(*) FROM notifications WHERE recipient=? AND is_read=0",
+        (username,)
+    ).fetchone()[0]
+    con.close()
+    return count
+
+
+# DESIGN
 STYLE = """
 *{box-sizing:border-box}
 body{
@@ -318,6 +430,13 @@ padding:12px;
 border-radius:8px;
 margin:8px 0
 }
+.notification{
+padding:15px;
+border-radius:10px;
+background:#252733;
+margin:10px 0;
+border:1px solid #393047
+}
 @media(min-width:801px){
 .sidebar{
 position:fixed;
@@ -346,62 +465,69 @@ box-shadow:10px 0 30px #0008
 }
 .sidebar.open{display:block}
 main{padding:18px}
+nav{gap:9px;font-size:13px}
 }
 """
 
 
 HEADER = """
 <header>
-  <div style="display:flex;align-items:center">
-    <button class="mobile-menu" onclick="toggleMenu()">☰</button>
-    <a class="logo" href="/">5TVE</a>
-  </div>
-  <nav>
-    {% if user %}
-      <a href="/yukle">＋ Yükle</a>
-      <a href="/ayarlar">⚙ Ayarlar</a>
-      <a href="/profil">Profilim</a>
-      <a href="/cikis">Çıkış</a>
-    {% else %}
-      <a href="/giris">Giriş</a>
-      <a href="/kayit">Kayıt Ol</a>
-    {% endif %}
-  </nav>
+ <div style="display:flex;align-items:center">
+   <button class="mobile-menu" onclick="toggleMenu()">☰</button>
+   <a class="logo" href="/">5TVE</a>
+ </div>
+ <nav>
+   {% if user %}
+     <a href="/yukle">＋ Yükle</a>
+     <a href="/bildirimler">🔔 {{unread_count}}</a>
+     <a href="/ayarlar">⚙ Ayarlar</a>
+     <a href="/profil">Profilim</a>
+     <a href="/cikis">Çıkış</a>
+   {% else %}
+     <a href="/giris">Giriş</a>
+     <a href="/kayit">Kayıt Ol</a>
+   {% endif %}
+ </nav>
 </header>
 """
 
 
 SIDEBAR = """
 <aside class="sidebar" id="sidebar">
-  <h3>KATEGORİLER</h3>
-  <div class="side">
-    <a href="/kategoriler">▦ Tüm kategoriler</a>
-    {% for category in categories %}
-      <a href="{{ url_for('category_page', category=category) }}">› {{ category }}</a>
-    {% endfor %}
-  </div>
+ <h3>5TVE MENÜ</h3>
+ <div class="side">
+   <a href="/">⌂ Ana Sayfa</a>
+   <a href="/aboneliklerim">▣ Aboneliklerim</a>
+   <a href="/kategoriler">▦ Tüm kategoriler</a>
+   {% for category in categories %}
+     <a href="{{ url_for('category_page', category=category) }}">› {{ category }}</a>
+   {% endfor %}
+ </div>
 </aside>
 <script>
 function toggleMenu(){
-  document.getElementById('sidebar').classList.toggle('open');
+ document.getElementById('sidebar').classList.toggle('open');
 }
 </script>
 """
 
 
-# DÜZELTİLEN BÖLÜM:
-# Header ve Sidebar artık önce kendi Jinja şablonlarından geçirilir.
+# PAGE SYSTEM
 def page(template, **kwargs):
+    username = session.get("user")
+
     context = {
         "style": STYLE,
         "categories": CATEGORIES,
-        "user": session.get("user"),
+        "user": username,
+        "unread_count": notification_count(username) if username else 0,
         **kwargs
     }
 
     context["header"] = render_template_string(
         HEADER,
-        user=context["user"]
+        user=context["user"],
+        unread_count=context["unread_count"]
     )
 
     context["sidebar"] = render_template_string(
@@ -409,9 +535,17 @@ def page(template, **kwargs):
         categories=CATEGORIES
     )
 
+    # FAVICON: Logo bütün sayfalara otomatik eklenir.
+    template = template.replace(
+        "<head>",
+        '<head>\n<link rel="icon" type="image/webp" href="/static/5tveprofil.webp">',
+        1
+    )
+
     return render_template_string(template, **context)
 
 
+# TEMPLATES
 HOME = """
 <!doctype html>
 <html lang="tr">
@@ -426,23 +560,38 @@ HOME = """
 <div class="layout">
 {{sidebar|safe}}
 <main>
-  <h1>5TVE'ye Hoş Geldin</h1>
-  <p class="muted">Videoları keşfetmek için bir kategori seç.</p>
+ <h1>5TVE'ye Hoş Geldin</h1>
+ <p class="muted">Videoları keşfetmek için bir kategori seç.</p>
 
-  <form method="get" action="/ara">
-    <input name="q" placeholder="Video ara..." value="{{q}}">
-    <button>Ara</button>
-  </form>
+ <form method="get" action="/ara">
+   <input name="q" placeholder="Video ara..." value="{{q}}">
+   <button>Ara</button>
+ </form>
 
-  <h2>Kategoriler</h2>
-  <div class="grid">
-    {% for category in categories %}
-      <a class="category-card"
-         href="{{url_for('category_page',category=category)}}">
-         {{category}} →
-      </a>
-    {% endfor %}
-  </div>
+ <h2>Kategoriler</h2>
+ <div class="grid">
+   {% for category in categories %}
+     <a class="category-card"
+        href="{{url_for('category_page',category=category)}}">
+        {{category}} →
+     </a>
+   {% endfor %}
+ </div>
+
+ <h2>Son Videolar</h2>
+ {% for v in videos %}
+ <div class="card">
+   <h3>{{v.title}}</h3>
+   <small><a href="/kanal/{{v.owner}}">{{v.owner}}</a> · {{v.created_at}}</small>
+   <video controls preload="metadata">
+     <source src="/video/{{v.filename}}">
+   </video>
+   <p>❤️ {{v.like_count}} beğeni</p>
+   <a href="/kategori/{{v.category or 'Genel'}}">#{{v.category or 'Genel'}}</a>
+ </div>
+ {% else %}
+ <p>Henüz video yüklenmemiş.</p>
+ {% endfor %}
 </main>
 </div>
 </body>
@@ -606,7 +755,19 @@ onchange="document.getElementById('photoForm').submit()">
 <div>
 <h1>{{display_name}}</h1>
 <p class="muted">@{{channel}}</p>
-<p>{{videos|length}} video</p>
+<p>{{videos|length}} video · {{subscribers}} abone</p>
+
+{% if user and not is_owner %}
+<form method="post" action="/abone-ol/{{channel}}">
+{% if is_subscribed %}
+<button>Abonelikten çık</button>
+{% else %}
+<button>＋ Abone ol</button>
+{% endif %}
+</form>
+{% elif is_owner %}
+<p class="muted">Bu senin kanalın.</p>
+{% endif %}
 </div>
 </div>
 
@@ -618,6 +779,7 @@ onchange="document.getElementById('photoForm').submit()">
 <video controls>
 <source src="/video/{{v.filename}}">
 </video>
+<p>❤️ {{v.like_count}} beğeni</p>
 </div>
 {% else %}
 <p>Bu kanalda henüz video yok.</p>
@@ -682,60 +844,54 @@ minlength="6" required>
 """
 
 
-def get_videos(user=None, category=None, search=None):
-    con = db()
-    sql = "SELECT * FROM videos WHERE 1=1"
-    args = []
-
-    if category:
-        sql += " AND category=?"
-        args.append(category)
-
-    if search:
-        sql += " AND title LIKE ?"
-        args.append("%" + search + "%")
-
-    sql += " ORDER BY id DESC"
-    rows = con.execute(sql, args).fetchall()
-
-    result = []
-
-    for row in rows:
-        item = dict(row)
-
-        item["like_count"] = con.execute(
-            "SELECT COUNT(*) FROM likes WHERE video_id=?",
-            (row["id"],)
-        ).fetchone()[0]
-
-        item["liked"] = False
-
-        if user:
-            item["liked"] = con.execute(
-                "SELECT 1 FROM likes WHERE video_id=? AND username=?",
-                (row["id"], user)
-            ).fetchone() is not None
-
-        item["comments"] = con.execute(
-            """SELECT username,content FROM comments
-               WHERE video_id=? ORDER BY id DESC""",
-            (row["id"],)
-        ).fetchall()
-
-        result.append(item)
-
-    con.close()
-    return result
+NOTIFICATIONS_PAGE = """
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bildirimler - 5TVE</title>
+<style>{{style}}</style>
+</head>
+<body>
+{{header|safe}}
+<div class="layout">
+{{sidebar|safe}}
+<main>
+<h1>🔔 Bildirimler</h1>
+{% for n in notifications %}
+<div class="notification">
+<b><a href="/kanal/{{n.actor}}">@{{n.actor}}</a></b>
+{{n.message}}
+<p class="muted">{{n.created_at}}</p>
+</div>
+{% else %}
+<p>Henüz bildirimin yok.</p>
+{% endfor %}
+</main>
+</div>
+</body>
+</html>
+"""
 
 
+# HOME
 @app.route("/")
 def home():
-    return page(HOME, q="")
+    return page(
+        HOME,
+        q="",
+        videos=get_videos(session.get("user"))[:12]
+    )
 
 
 @app.route("/kategoriler")
 def categories_page():
-    return page(HOME, q="")
+    return page(
+        HOME,
+        q="",
+        videos=get_videos(session.get("user"))[:12]
+    )
 
 
 @app.route("/kategori/<path:category>")
@@ -761,6 +917,7 @@ def search_page():
     )
 
 
+# REGISTER
 @app.route("/kayit", methods=["GET", "POST"])
 def register():
     error = ""
@@ -797,6 +954,7 @@ def register():
     return page(AUTH, title="Kayıt Ol", error=error)
 
 
+# LOGIN
 @app.route("/giris", methods=["GET", "POST"])
 def login():
     error = ""
@@ -822,6 +980,7 @@ def login():
     return page(AUTH, title="Giriş Yap", error=error)
 
 
+# GOOGLE LOGIN
 @app.route("/google")
 def google_login():
     if not os.environ.get("GOOGLE_CLIENT_ID") or not os.environ.get("GOOGLE_CLIENT_SECRET"):
@@ -884,12 +1043,14 @@ def google_callback():
     return redirect("/")
 
 
+# LOGOUT
 @app.route("/cikis")
 def logout():
     session.clear()
     return redirect("/")
 
 
+# PROFILE
 @app.route("/profil")
 @login_required
 def my_profile():
@@ -924,6 +1085,25 @@ def channel(username):
 
         videos.append(item)
 
+    is_owner = session.get("user") == username
+    is_subscribed = False
+
+    if session.get("user") and not is_owner:
+        is_subscribed = con.execute("""
+            SELECT 1
+            FROM subscriptions s
+            JOIN users subscriber ON subscriber.id=s.subscriber_id
+            JOIN users channel ON channel.id=s.channel_id
+            WHERE subscriber.username=? AND channel.username=?
+        """, (session["user"], username)).fetchone() is not None
+
+    subscribers = con.execute("""
+        SELECT COUNT(*)
+        FROM subscriptions s
+        JOIN users u ON u.id=s.channel_id
+        WHERE u.username=?
+    """, (username,)).fetchone()[0]
+
     con.close()
 
     return page(
@@ -932,10 +1112,119 @@ def channel(username):
         display_name=account["display_name"] or username,
         profile_image=account["profile_image"],
         videos=videos,
-        is_owner=session.get("user") == username
+        is_owner=is_owner,
+        is_subscribed=is_subscribed,
+        subscribers=subscribers
     )
 
 
+# SUBSCRIBE / UNSUBSCRIBE
+@app.route("/abone-ol/<username>", methods=["POST"])
+@login_required
+def subscribe(username):
+    current_username = session["user"]
+
+    if current_username == username:
+        return redirect(url_for("channel", username=username))
+
+    con = db()
+
+    subscriber = con.execute(
+        "SELECT id FROM users WHERE username=?",
+        (current_username,)
+    ).fetchone()
+
+    channel_user = con.execute(
+        "SELECT id FROM users WHERE username=?",
+        (username,)
+    ).fetchone()
+
+    if not subscriber or not channel_user:
+        con.close()
+        abort(404)
+
+    existing = con.execute(
+        """SELECT id FROM subscriptions
+           WHERE subscriber_id=? AND channel_id=?""",
+        (subscriber["id"], channel_user["id"])
+    ).fetchone()
+
+    if existing:
+        con.execute(
+            "DELETE FROM subscriptions WHERE subscriber_id=? AND channel_id=?",
+            (subscriber["id"], channel_user["id"])
+        )
+    else:
+        con.execute(
+            "INSERT OR IGNORE INTO subscriptions(subscriber_id,channel_id) VALUES (?,?)",
+            (subscriber["id"], channel_user["id"])
+        )
+
+        con.execute(
+            """INSERT INTO notifications(recipient,actor,message)
+               VALUES (?,?,?)""",
+            (username, current_username, "kanalına abone oldu.")
+        )
+
+    con.commit()
+    con.close()
+
+    return redirect(url_for("channel", username=username))
+
+
+# MY SUBSCRIPTIONS
+@app.route("/aboneliklerim")
+@login_required
+def my_subscriptions():
+    con = db()
+
+    subscribed = con.execute("""
+        SELECT channel.username
+        FROM subscriptions s
+        JOIN users subscriber ON subscriber.id=s.subscriber_id
+        JOIN users channel ON channel.id=s.channel_id
+        WHERE subscriber.username=?
+    """, (session["user"],)).fetchall()
+
+    owners = [row["username"] for row in subscribed]
+
+    con.close()
+
+    return page(
+        VIDEO_LIST,
+        title="Aboneliklerim",
+        videos=get_videos(session["user"], owners=owners)
+    )
+
+
+# NOTIFICATIONS
+@app.route("/bildirimler")
+@login_required
+def notifications_page():
+    con = db()
+
+    notifications = con.execute(
+        """SELECT * FROM notifications
+           WHERE recipient=?
+           ORDER BY id DESC LIMIT 100""",
+        (session["user"],)
+    ).fetchall()
+
+    con.execute(
+        "UPDATE notifications SET is_read=1 WHERE recipient=?",
+        (session["user"],)
+    )
+
+    con.commit()
+    con.close()
+
+    return page(
+        NOTIFICATIONS_PAGE,
+        notifications=notifications
+    )
+
+
+# PROFILE PHOTO
 @app.route("/profil-fotografi", methods=["POST"])
 @login_required
 def profile_photo():
@@ -944,7 +1233,6 @@ def profile_photo():
     if not file or not file.filename or not allowed_file(
         file.filename, IMAGE_EXTENSIONS
     ):
-        flash("JPG, PNG veya WEBP fotoğrafı seç.")
         return redirect("/profil")
 
     extension = file.filename.rsplit(".", 1)[1].lower()
@@ -968,6 +1256,7 @@ def profile_image(filename):
     return send_from_directory(PROFILE_FOLDER, filename)
 
 
+# SETTINGS
 @app.route("/ayarlar")
 @login_required
 def settings():
@@ -1023,6 +1312,7 @@ def change_password():
     return redirect("/ayarlar?message=Şifre+değiştirildi")
 
 
+# VIDEO UPLOAD
 @app.route("/yukle", methods=["GET", "POST"])
 @login_required
 def upload():
@@ -1059,11 +1349,13 @@ def upload():
     return redirect(url_for("category_page", category=category))
 
 
+# VIDEO SERVING
 @app.route("/video/<filename>")
 def serve_video(filename):
     return send_from_directory(UPLOAD_FOLDER, filename)
 
 
+# LIKES
 @app.route("/begeni/<int:video_id>", methods=["POST"])
 @login_required
 def like(video_id):
@@ -1100,6 +1392,7 @@ def like(video_id):
     return redirect(request.referrer or "/")
 
 
+# COMMENTS
 @app.route("/yorum/<int:video_id>", methods=["POST"])
 @login_required
 def comment(video_id):
@@ -1125,6 +1418,7 @@ def comment(video_id):
     return redirect(request.referrer or "/")
 
 
+# ERROR HANDLERS
 @app.errorhandler(413)
 def too_large(error):
     return "Video 200 MB sınırını aşıyor.", 413
